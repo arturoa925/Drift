@@ -178,9 +178,22 @@ final class RoadNetworkService: ObservableObject {
         // what makes a real street grid read as dense/detailed up close.
         // `RoadSegment.name` stays optional, so `drawStreetLabels` already
         // skips labeling these; they just render as geometry.
+        //
+        // `[highway]` alone matches any way carrying that tag at all,
+        // including ones that don't correspond to anything actually on the
+        // ground: `construction`/`proposed`/`planned` haven't been built
+        // (or haven't yet), `abandoned`/`razed`/`disused` no longer exist,
+        // and `raceway` isn't a public road. Excluding those keeps a
+        // road-shaped tag from rendering as if it were a real, walkable
+        // street. `[area!="yes"]` excludes a separate failure mode: a way
+        // tagged `area=yes` is OSM's convention for "this closed way is a
+        // filled polygon, not a line" (e.g. a pedestrian plaza that still
+        // carries a `highway` value) — without this, one could come through
+        // as a `RoadSegment` and get drawn as a straight street through the
+        // middle of what's actually an open area's outline.
         let query = """
         [out:json][timeout:25];
-        way(around:\(radiusMeters),\(origin.latitude),\(origin.longitude))[highway];
+        way(around:\(radiusMeters),\(origin.latitude),\(origin.longitude))[highway][highway!~"^(construction|proposed|planned|abandoned|razed|disused|raceway)$"][area!="yes"];
         out geom;
         """
         var components = URLComponents(string: endpoint)

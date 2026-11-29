@@ -159,11 +159,18 @@ final class BuildingNetworkService: ObservableObject {
         return url
     }
 
+    private struct Candidate {
+        let elementID: Int
+        let points: [CLLocationCoordinate2D]
+        let areaMeters: Double
+        let tags: [String: String]
+    }
+
     /// Building footprints only come as closed ways here — no relations
     /// (multipolygons with holes), which covers the vast majority of OSM
     /// buildings and keeps this matching `RoadSegment`'s "ways only" scope.
     private static func buildings(from elements: [OverpassElement]) -> [BuildingShape] {
-        var result: [BuildingShape] = []
+        var candidates: [Candidate] = []
         for element in elements {
             guard let geometry = element.geometry, geometry.count >= 4 else { continue }
             var points = geometry.map { CLLocationCoordinate2D(latitude: $0.lat, longitude: $0.lon) }
@@ -176,24 +183,94 @@ final class BuildingNetworkService: ObservableObject {
                 points.removeLast()
             }
             guard points.count >= 3 else { continue }
+            let area = footprintAreaMeters(points)
             // Catches small structures that don't carry one of the
             // `minorBuildingValues` tags the query already excludes — e.g.
             // an untagged/generic `building=yes` shed. 20sqm sits below a
             // real single-car garage (~15-20sqm) and well below even a
             // small home's footprint, so this is a floor on "not a shed,"
             // not a judgment on house size.
-            guard footprintAreaMeters(points) >= 20 else { continue }
+            guard area >= 20 else { continue }
 
-            let tags = element.tags ?? [:]
+            candidates.append(Candidate(
+                elementID: element.id,
+                points: counterClockwise(points),
+                areaMeters: area,
+                tags: element.tags ?? [:]
+            ))
+        }
+
+        let drop = containerIndices(of: candidates)
+        let kept = candidates.enumerated().filter { !drop.contains($0.offset) }.map(\.element)
+        let context = heightContext(for: kept)
+
+        var result: [BuildingShape] = []
+        for candidate in kept {
             result.append(BuildingShape(
-                id: "\(element.id)",
-                footprint: counterClockwise(points),
-                height: height(from: tags),
-                swayPhase: swayPhase(for: element.id),
-                category: category(from: tags)
+                id: "\(candidate.elementID)",
+                footprint: candidate.points,
+                height: height(from: candidate.tags, footprintAreaMeters: candidate.areaMeters, context: context),
+                swayPhase: swayPhase(for: candidate.elementID),
+                category: category(from: candidate.tags)
             ))
         }
         return result
+    }
+
+    /// Outdoor malls, strip malls, and similar multi-tenant complexes are
+    /// often mapped in OSM as one large "shell" way tracing the whole
+    /// building's outline *in addition to* a separate way per individual
+    /// storefront inside it — both real, both legitimately tagged
+    /// `building`, but geometrically nested rather than adjacent. Left in,
+    /// the shell renders as one giant, semi-transparent building sitting
+    /// behind (and badly overlapping) every unit inside it, which is what
+    /// reads as "buildings crammed/overlapping" even though each
+    /// individual storefront's own footprint is perfectly accurate.
+    ///
+    /// A candidate is flagged as a shell only when some other, meaningfully
+    /// smaller candidate's centroid falls inside it — two ordinary adjacent
+    /// buildings that merely share a wall never satisfy "centroid inside,"
+    /// so true rowhouses/attached storefronts (the normal, correct kind of
+    /// "close together") are left alone.
+    private static func containerIndices(of candidates: [Candidate]) -> Set<Int> {
+        var containers: Set<Int> = []
+        for i in candidates.indices {
+            for j in candidates.indices where j != i {
+                guard candidates[j].areaMeters < candidates[i].areaMeters * 0.9 else { continue }
+                if contains(candidates[i].points, point: centroidCoordinate(candidates[j].points)) {
+                    containers.insert(i)
+                    break
+                }
+            }
+        }
+        return containers
+    }
+
+    private static func centroidCoordinate(_ points: [CLLocationCoordinate2D]) -> CLLocationCoordinate2D {
+        let latitude = points.reduce(0) { $0 + $1.latitude } / Double(points.count)
+        let longitude = points.reduce(0) { $0 + $1.longitude } / Double(points.count)
+        return CLLocationCoordinate2D(latitude: latitude, longitude: longitude)
+    }
+
+    /// Standard ray-casting point-in-polygon test, done directly in
+    /// lat/lon — winding direction and the degrees-vs-meters distinction
+    /// don't matter for "is this point inside," only for area/orientation.
+    private static func contains(_ polygon: [CLLocationCoordinate2D], point: CLLocationCoordinate2D) -> Bool {
+        var inside = false
+        var j = polygon.count - 1
+        for i in polygon.indices {
+            let a = polygon[i]
+            let b = polygon[j]
+            if (a.latitude > point.latitude) != (b.latitude > point.latitude) {
+                let slope = (b.longitude - a.longitude) / (b.latitude - a.latitude)
+                let x = a.longitude + slope * (point.latitude - a.latitude)
+                if point.longitude < x {
+                    inside.toggle()
+                }
+            }
+            j = i
+        }
+        return inside
     }
 
     /// `WorldView.draw` backface-culls each wall assuming the footprint
@@ -234,22 +311,114 @@ final class BuildingNetworkService: ObservableObject {
         return degreeArea * metersPerDegreeLongitude * WorldProjection.metersPerDegreeLatitude
     }
 
-    /// Prefers an explicit `height` tag (meters, sometimes suffixed like
-    /// "12 m" — trimmed before parsing); falls back to `building:levels` *
-    /// an assumed 3m-per-floor; falls back again to a flat category-based
-    /// guess when OSM has neither, which is common for residential ways.
-    private static func height(from tags: [String: String]) -> Double {
+    /// Real-world per-floor height, by category — a commercial ground floor
+    /// (tall storefront glazing, higher ceilings for retail) runs taller
+    /// than a typical residential floor, so treating every `building:levels`
+    /// count as a flat 3m/floor understates commercial height and slightly
+    /// overstates residential. These are still averages, not measurements,
+    /// but closer ones.
+    private static func floorHeightMeters(for category: BuildingCategory) -> Double {
+        switch category {
+        case .residential: return 3.0
+        case .commercial: return 3.8
+        case .other: return 3.3
+        }
+    }
+
+    /// `building:levels` counts full floors only — it doesn't include
+    /// whatever sits above the top floor's ceiling (parapet, mechanical
+    /// penthouse, pitched roof), which real buildings always have at least
+    /// a little of. A flat allowance on top of the levels estimate gets
+    /// closer to the real roofline than treating the top floor's ceiling
+    /// as the building's actual top.
+    private static let roofAllowanceMeters: Double = 1.5
+
+    /// An explicit measurement from OSM — a real `height` tag, or
+    /// `building:levels` converted with the category-aware per-floor
+    /// height above — or `nil` when the building carries neither and any
+    /// height has to be guessed.
+    private static func explicitHeight(from tags: [String: String]) -> Double? {
         if let heightTag = tags["height"],
            let value = Double(heightTag.trimmingCharacters(in: CharacterSet.letters.union(.whitespaces))) {
             return value
         }
         if let levelsTag = tags["building:levels"], let levels = Double(levelsTag) {
-            return levels * 3
+            return levels * floorHeightMeters(for: category(from: tags)) + roofAllowanceMeters
         }
-        switch category(from: tags) {
-        case .residential: return 9
-        case .commercial: return 14
-        case .other: return 11
+        return nil
+    }
+
+    private struct HeightContext {
+        /// Mean real (tagged) height per category, from this same fetch
+        /// batch — `nil` for a category with too few real samples nearby to
+        /// trust (one tagged building could be an outlier, e.g. a lone
+        /// church tower among houses).
+        let averageHeight: [BuildingCategory: Double]
+        let averageFootprint: [BuildingCategory: Double]
+    }
+
+    /// Building height coverage in OSM is patchy and *clustered* — a given
+    /// neighborhood is usually either well-tagged (a recent survey/import)
+    /// or not at all, rarely a uniform mix. That means the untagged
+    /// buildings in any one fetch are much better estimated from the real,
+    /// tagged buildings in that *same* fetch than from one fixed global
+    /// number: a downtown fetch with real 80m towers nearby should guess
+    /// tall for its untagged neighbors, a suburban fetch with real 9m
+    /// houses nearby should guess short, and a flat global default can't
+    /// tell those apart at all.
+    private static func heightContext(for candidates: [Candidate]) -> HeightContext {
+        struct Stat { var totalHeight = 0.0; var totalArea = 0.0; var count = 0 }
+        var stats: [BuildingCategory: Stat] = [:]
+        for candidate in candidates {
+            guard let known = explicitHeight(from: candidate.tags) else { continue }
+            let cat = category(from: candidate.tags)
+            stats[cat, default: Stat()].totalHeight += known
+            stats[cat, default: Stat()].totalArea += candidate.areaMeters
+            stats[cat, default: Stat()].count += 1
+        }
+        var averageHeight: [BuildingCategory: Double] = [:]
+        var averageFootprint: [BuildingCategory: Double] = [:]
+        // Require at least 2 real samples before trusting the local
+        // average — a single tagged building in a batch could be anything.
+        for (cat, stat) in stats where stat.count >= 2 {
+            averageHeight[cat] = stat.totalHeight / Double(stat.count)
+            averageFootprint[cat] = stat.totalArea / Double(stat.count)
+        }
+        return HeightContext(averageHeight: averageHeight, averageFootprint: averageFootprint)
+    }
+
+    /// Prefers an explicit `height`/`building:levels` measurement; falls
+    /// back to this fetch's own local average height for the building's
+    /// category (see `heightContext`), scaled by how this particular
+    /// footprint compares to the neighborhood's average footprint so
+    /// untagged buildings in the same batch aren't all flattened to one
+    /// identical height; falls back again to a fixed, footprint-scaled
+    /// guess only when there's no local data at all to go on (e.g. a fetch
+    /// with zero tagged buildings in it).
+    private static func height(from tags: [String: String], footprintAreaMeters: Double, context: HeightContext) -> Double {
+        if let known = explicitHeight(from: tags) { return known }
+
+        let cat = category(from: tags)
+        if let localAverage = context.averageHeight[cat] {
+            let neighborhoodFootprint = context.averageFootprint[cat] ?? footprintAreaMeters
+            let footprintRatio = neighborhoodFootprint > 0 ? footprintAreaMeters / neighborhoodFootprint : 1
+            // Clamped so one unusually large/small footprint can't swing
+            // the estimate wildly — this is a mild per-building variation
+            // on a trusted local average, not an independent estimate.
+            let scale = min(max(footprintRatio, 0.6), 1.6)
+            return localAverage * scale
+        }
+
+        switch cat {
+        case .residential:
+            // Apartment buildings are residential but routinely multi-story
+            // in a way a single-family house never is — keeping them at the
+            // same flat 9m as a house is its own "out of proportion" case.
+            return tags["building"] == "apartments" ? 18 : 9
+        case .commercial:
+            return max(14, min(sqrt(footprintAreaMeters) * 0.6, 40))
+        case .other:
+            return max(11, min(sqrt(footprintAreaMeters) * 0.5, 35))
         }
     }
 
