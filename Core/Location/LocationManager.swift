@@ -69,8 +69,12 @@ extension LocationManager: CLLocationManagerDelegate {
     // (this class is @MainActor), so each one hops over with a Task.
 
     nonisolated func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+        // Read off the manager here — sending the manager itself into the
+        // MainActor task trips Swift 6 region isolation (CLLocationManager
+        // isn't Sendable). The status value is a plain enum and is fine.
+        let status = manager.authorizationStatus
         Task { @MainActor in
-            authorizationStatus = manager.authorizationStatus
+            authorizationStatus = status
         }
     }
 

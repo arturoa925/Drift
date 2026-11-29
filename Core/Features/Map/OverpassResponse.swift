@@ -11,11 +11,15 @@ import Foundation
 /// mirrors `WeatherResponse.swift`'s role for Open-Meteo. The query always
 /// asks for `out geom;`, so every way's `geometry` arrives inline and no
 /// separate node lookup is ever needed.
-struct OverpassResponse: Decodable {
+///
+/// `nonisolated` opts these out of `SWIFT_DEFAULT_ACTOR_ISOLATION =
+/// MainActor` so their `Decodable` conformances stay usable from tests and
+/// any other nonisolated context (same pattern as `WorldProjection`).
+nonisolated struct OverpassResponse: Decodable, Sendable {
     let elements: [OverpassElement]
 }
 
-struct OverpassElement: Decodable {
+nonisolated struct OverpassElement: Decodable, Sendable {
     let type: String
     let id: Int
     let tags: [String: String]?
@@ -27,7 +31,7 @@ struct OverpassElement: Decodable {
     var name: String? { tags?["name"] }
 }
 
-struct OverpassPoint: Decodable {
+nonisolated struct OverpassPoint: Decodable, Sendable {
     let lat: Double
     let lon: Double
 }

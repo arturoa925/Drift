@@ -10,10 +10,14 @@ import Foundation
 /// Decodes Open-Meteo's `/v1/forecast` response. Only pulls the `current`
 /// block's WMO weather code — that's the only field `WeatherService` needs
 /// to answer "what's the `WeatherCondition` right now."
-struct WeatherResponse: Decodable {
+///
+/// `nonisolated` opts these out of `SWIFT_DEFAULT_ACTOR_ISOLATION =
+/// MainActor` so `Decodable` stays usable off the main actor (same pattern
+/// as `OverpassResponse` / `WorldProjection`).
+nonisolated struct WeatherResponse: Decodable, Sendable {
     let current: Current
 
-    struct Current: Decodable {
+    nonisolated struct Current: Decodable, Sendable {
         let weatherCode: Int
 
         enum CodingKeys: String, CodingKey {

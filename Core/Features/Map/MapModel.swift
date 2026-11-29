@@ -54,8 +54,13 @@ final class MapModel: ObservableObject {
     var weatherCondition: WeatherCondition { weatherService.condition }
 
     private var cancellables: Set<AnyCancellable> = []
-    private var clockTimer: Timer?
-    private var weatherTimer: Timer?
+    // `nonisolated(unsafe)` so `deinit` can invalidate them — `deinit` is
+    // always nonisolated, and under `SWIFT_DEFAULT_ACTOR_ISOLATION =
+    // MainActor` a plain `Timer?` property can't be touched from there.
+    // Invalidation is the only access outside the main actor, and Timer
+    // invalidation is safe to call from any thread.
+    private nonisolated(unsafe) var clockTimer: Timer?
+    private nonisolated(unsafe) var weatherTimer: Timer?
 
     init(
         locationManager: LocationManager? = nil,
